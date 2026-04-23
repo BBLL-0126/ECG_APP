@@ -1,4 +1,4 @@
-name: Build ECG App—— 1
+name: Build ECG App
 
 on: [push, pull_request]
 
@@ -7,29 +7,34 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v3
+      # 1. 检出你的代码库 (已升级为最新的 v4)
+      - name: Checkout source code
+        uses: actions/checkout@v4
 
+      # 2. 获取当前日期 (用于缓存)
       - name: Get Date
         id: get-date
         run: |
           echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
         shell: bash
 
+      # 3. 缓存构建环境，加快以后打包的速度 (已升级为最新的 v4)
       - name: Cache Buildozer global directory
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: .buildozer
           key: buildozer-global-${{ runner.os }}-${{ steps.get-date.outputs.date }}
 
+      # 4. 核心打包步骤：使用最稳定的社区版 Buildozer Action
       - name: Build with Buildozer
-        uses: kivy/buildozer-action@v1.5.0
+        uses: ArtemSBulgakov/buildozer-action@v1
         with:
-          buildozer_version: master
           command: buildozer android debug
-          repository_root: .
+          buildozer_version: master
 
+      # 5. 提取并上传生成的 APK 文件以供下载 (已升级为最新的 v4)
       - name: Upload Artifact
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: ECG_System_MatePad
           path: bin/*.apk
