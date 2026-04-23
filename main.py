@@ -18,13 +18,11 @@ from kivy.core.window import Window
 from kivy.utils import get_color_from_hex
 from kivy.utils import platform
 from kivy.uix.popup import Popup
-#-----csv-----
+# -----csv-----
 import os
 import csv
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from kivy.utils import platform
-from kivy.app import App
 
 
 class CSVDataManager:
@@ -106,13 +104,17 @@ class CSVDataManager:
                         pass
         except Exception as e:
             pass
+
+
 # === 全局样式 ===
 FONT_NAME = 'simhei.ttf'
 EMOJI_FONT = 'seguiemj.ttf'
 Window.clearcolor = get_color_from_hex('#F9F9F9')
 
+
 def E(emoji_char):
     return f"[font={EMOJI_FONT}]{emoji_char}[/font]"
+
 
 class RichLogBox(Label):
     def __init__(self, **kwargs):
@@ -138,11 +140,9 @@ class RichLogBox(Label):
         self.border.rectangle = (self.x, self.y, self.width, self.height)
         self.text_size = (self.width - 30, self.height - 30)
 
+
 # ==========================================
-# 1. 硬件线程 (纯硬件串口物理通道)
-# ==========================================
-# ==========================================
-# 1. 强化版硬件线程 (解决延迟与乱码问题)
+# 1. 强化版硬件线程 (支持 安卓 HC-05 蓝牙及 8字节硬件协议)
 # ==========================================
 class HardwareThread(threading.Thread):
     def __init__(self, data_callback, status_callback):
@@ -150,88 +150,144 @@ class HardwareThread(threading.Thread):
         self.data_callback = data_callback
         self.status_callback = status_callback
         self.running = True
+        self.daemon = True
 
     def run(self):
         if platform == 'android':
-            self.run_bluetooth_mode()
+            self.run_android_bluetooth()
         else:
             self.run_serial_mode()
 
-    def run_serial_mode(self):
-        self.status_callback("【探测中】正在寻找 USB 链路...")
-        ports = list(serial.tools.list_ports.comports())
-        if not ports:
-            self.status_callback("【错误】未检测到串口设备，请检查 CH340 驱动！")
-            return
+    def run_android_bluetooth(self):
+        """安卓专属蓝牙 HC-05 SPP 读取通道"""
+        import time
+        from jnius import autoclass
 
-        port_name = ports[0].device
-        try:
-            # 提高串口读取的鲁棒性
-            ser = serial.Serial(port_name, 115200, timeout=0.05)
-            # 开局先清空一次缓冲区
-            ser.reset_input_buffer()
+        while self.running:
+            self.status_callback("【蓝牙系统】正在手机配对列表中寻找 HC-05...")
+            socket = None
+            try:
+                BluetoothAdapter = autoclass('android.bluetooth.BluetoothAdapter')
+                UUID = autoclass('java.util.UUID')
+                adapter = BluetoothAdapter.getDefaultAdapter()
 
-            while self.running:
-                # 【核心修改点】贪婪读取机制：如果缓冲区堆积了太多数据，直接跳到最后
-                if ser.in_waiting > 500:
-                    # 缓冲区过载（积压了旧信号），瞬间丢弃旧数据，直接抓最新的！
-                    ser.reset_input_buffer()
+                if adapter is None or not adapter.isEnabled():
+                    self.status_callback("【提示】请先在下拉菜单打开手机的主蓝牙功能！")
+                    time.sleep(5)
+                    continue
 
-                line_bytes = ser.readline()
-                if line_bytes:
+                target_device = None
+                paired_devices = adapter.getBondedDevices().toArray()
+                for device in paired_devices:
+                    name = str(device.getName()).upper()
+                    # 寻找名字里带有 HC 或者 BT 的蓝牙设备
+                    if "HC" in name or "HC-05" in name or "BT" in name:
+                        target_device = device
+                        break
+
+                if not target_device:
+                    self.status_callback("【提示】未找到已配对的 HC-05 设备，请先去系统设置里配对")
+                    time.sleep(5)
+                    continue
+
+                spp_uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+                socket = target_device.createRfcommSocketToServiceRecord(spp_uuid)
+                socket.connect()
+
+                self.status_callback("【成功】蓝牙二进制通道打通，信号加载中...")
+                istream = socket.getInputStream()
+
+                while self.running:
+                    # 严格按照 C 语言发出的 8 字节二进制包解析
+                    if istream.read() == 0xAA:  # 帧头1
+                        if istream.read() == 0x55:  # 帧头2
+                            # 连续读取后续 6 字节
+                            adc_high = istream.read()
+                            adc_low = istream.read()
+                            bpm_val = istream.read()
+                            hrv_high = istream.read()
+                            hrv_low = istream.read()
+                            status_code = istream.read()
+
+                            adc_val = (adc_high << 8) | adc_low
+                            hrv_val = (hrv_high << 8) | hrv_low
+
+                            self.process_and_emit(adc_val, bpm_val, hrv_val, status_code)
+
+            except Exception as e:
+                self.status_callback("【警告】蓝牙连接中断或设备关机，重连中...")
+                if socket:
                     try:
-                        line = line_bytes.decode('utf-8', errors='ignore').strip()
-                        if line:
-                            self.parse_and_emit(line)
+                        socket.close()
                     except:
-                        continue
-        except Exception as e:
-            self.status_callback(f"【链路中断】: {str(e)}")
+                        pass
+                time.sleep(3)
 
-    def parse_and_emit(self, line):
-        try:
-            # 1. 极其严格且容错的正则提取
-            # 使用更强力的匹配，防止数据因为粘连导致提取失败
-            m_ecg = re.search(r'ECG:([-+]?\d*\.?\d+)', line)
-            m_bpm = re.search(r'BPM:(\d+)', line)
-            m_hrv = re.search(r'HRV:(\d+)', line)
+    def run_serial_mode(self):
+        """PC 测试专用 USB 读取通道"""
+        import time
+        self.status_callback("【探测中】正在寻找 USB 链路...")
+        while self.running:
+            ports = list(serial.tools.list_ports.comports())
+            if not ports:
+                self.status_callback("【错误】未检测到串口设备，请检查 CH340 驱动！")
+                time.sleep(2)
+                continue
 
-            # 2. 提取数值
-            ecg_val = float(m_ecg.group(1)) if m_ecg else 0.0
-            bpm_val = int(m_bpm.group(1)) if m_bpm else 0
-            hrv_val = int(m_hrv.group(1)) if m_hrv else 0
+            try:
+                ser = serial.Serial(ports[0].device, 115200, timeout=1)
+                ser.reset_input_buffer()
 
-            # 3. 实时状态判定
-            rhythm_str = "Wait"
-            if "Normal" in line:
-                rhythm_str = "Normal"
-            elif "AFib" in line:
-                rhythm_str = "AFib"
-            elif "PVC" in line:
-                rhythm_str = "PVC"
-            elif "Wait" in line:
-                rhythm_str = "Wait"
+                while self.running:
+                    # 缓冲区过载保护：挤压了立刻丢掉，防止UI延迟
+                    if ser.in_waiting > 500:
+                        ser.reset_input_buffer()
 
-            # 4. 【同步推送机制】不再屏蔽 BPM=0 的数据
-            # 只要有数据过来，哪怕是 Wait，也要推给 UI，这样界面才会“动”起来
-            self.data_callback(ecg_val, bpm_val, hrv_val, rhythm_str)
+                    if ser.read(1) == b'\xaa':
+                        if ser.read(1) == b'\x55':
+                            data = ser.read(6)
+                            if len(data) == 6:
+                                adc_val = (data[0] << 8) | data[1]
+                                bpm_val = data[2]
+                                hrv_val = (data[3] << 8) | data[4]
+                                status_code = data[5]
+                                self.process_and_emit(adc_val, bpm_val, hrv_val, status_code)
+            except Exception as e:
+                self.status_callback(f"【链路中断】: {str(e)}")
+                time.sleep(2)
 
-            # 5. 只有真正有数值时才录入 CSV，防止日志被 Wait 刷屏
-            if bpm_val > 0 and rhythm_str != "Wait":
-                app = App.get_running_app()
-                if hasattr(app, 'csv_manager'):
-                    app.csv_manager.save_data(bpm_val, hrv_val, rhythm_str)
+    def process_and_emit(self, adc, bpm, hrv, status_code):
+        # 1. 状态映射 (完美贴合 UI 判断逻辑)
+        status_map = {
+            0: "Wait",  # 导联脱落
+            1: "Wait",  # 计算中
+            2: "Normal",  # 正常
+            3: "AFib",  # 房颤
+            4: "PVC"  # 早搏
+        }
+        rhythm_str = status_map.get(status_code, "Wait")
 
-        except Exception as e:
-            # 静默处理解析残缺行
-            pass
+        # 2. 将 ADC(0-4095) 处理为 UI 原本识别的震荡幅度浮点数
+        ecg_val = (adc - 2048.0) / 10.0
+
+        # 3. 实时推送给 UI
+        self.data_callback(ecg_val, bpm, hrv, rhythm_str)
+
+        # 4. 存入 CSV 管理器
+        if bpm > 0 and rhythm_str != "Wait":
+            app = App.get_running_app()
+            if hasattr(app, 'csv_manager'):
+                app.csv_manager.save_data(bpm, hrv, rhythm_str)
 
     def stop(self):
         self.running = False
+
+
 # ==========================================
 # 2. 精密 ECG 绘图 Widget
 # ==========================================
 from kivy.uix.floatlayout import FloatLayout
+
 
 class ECGPlotWidget(FloatLayout):
     def __init__(self, **kwargs):
@@ -316,18 +372,14 @@ class ECGPlotWidget(FloatLayout):
 
     def push_data(self, value):
         # 1. 【极速基线回正】 (把 0.05 改成 0.25，提高 5 倍回正速度！)
-        # 这样当你人一动，波形即便乱飞，也会在 0.1 秒内“嗖”地一下回到正中央。
         self.baseline = self.baseline * 0.75 + value * 0.25
         clean_value = value - self.baseline
 
         # 2. 【智能抗噪低通滤网】 (增大旧数据权重到 0.85)
-        # 这会像抹了磨皮滤镜一样，把那些锯齿状的毛刺“烫平”。
         if not hasattr(self, 'last_smoothed'): self.last_smoothed = 0
         self.last_smoothed = self.last_smoothed * 0.85 + clean_value * 0.15
 
         # 3. 【防削峰动态倍率】
-        # 看你的图，信号已经爆表了。我们要把倍率降下来，建议 1.5 ~ 2.0。
-        # 只要波形不顶到 60 轴，你就永远不会觉得它“不动了”。
         final_value = self.last_smoothed * 1.8
 
         # 4. 【溢出保护】 防止极端移动导致界面崩溃
@@ -365,6 +417,7 @@ class ECGPlotWidget(FloatLayout):
 
         self.line.points = points
 
+
 # ==========================================
 # 3. 主应用 App
 # ==========================================
@@ -374,7 +427,8 @@ class ECGApp(App):
 
         self.current_bpm = 0
         self.current_hrv = 0
-        self.current_rhythm = "Normal"
+        # 【修复1】默认设定为 Wait，绝不盲目乐观预判为正常
+        self.current_rhythm = "Wait"
         self.diag_status = 'IDLE'
         self.prep_countdown = 0
         self.valid_data_ticks = 0
@@ -443,13 +497,15 @@ class ECGApp(App):
 
     def on_serial_data(self, ecg_val, bpm_val, hrv_val, rhythm_str):
         self.last_valid_data_time = time.time()
-
         self.graph.push_data(ecg_val)
-        if bpm_val > 0:
+
+        # 【修复2】如果是脱落或者测不出心率，强制压制状态，绝不沿用以前状态
+        if rhythm_str == "Wait" or bpm_val == 0:
+            self.current_rhythm = "Wait"
+        else:
             self.current_bpm = bpm_val
             self.current_hrv = hrv_val
-            if rhythm_str != "Wait":
-                self.current_rhythm = rhythm_str
+            self.current_rhythm = rhythm_str
 
         if self.diag_status != 'IDLE':
             self.graph.display_mode = 'WAVE'
@@ -508,7 +564,7 @@ class ECGApp(App):
                 self.advice_box.text = (
                     f"{E('⚠️')}【检测中断警告：链路静默】\n"
                     "未侦测到实时硬件波形！请确认：\n"
-                    "1. 连接线是否插稳，COM通讯端是否被其他程序干死占用。\n"
+                    "1. 蓝牙连接或COM通讯端是否正常工作。\n"
                     "2. 传感器导联金属片是否完全贴紧肌肤导电。"
                 )
                 self.diag_status = 'IDLE'
@@ -545,6 +601,11 @@ class ECGApp(App):
             self.valid_data_ticks = max(0, self.valid_data_ticks - 1)
             return
 
+        # 【修复3】极度关键：检测不到有效心跳时，卡死进度条！防止收集10次虚假的数值当成健康！
+        if self.current_bpm == 0 or self.current_rhythm == "Wait":
+            self.advice_box.text = f"{E('⚠️')}【等候心动周期】未捕获到有效心跳搏动，检测进度已挂起..."
+            return
+
         self.valid_data_ticks += 0.5
         if int(self.valid_data_ticks) > len(self.rhythm_history):
             self.rhythm_history.append(self.current_rhythm)
@@ -554,7 +615,6 @@ class ECGApp(App):
             self.status_label.text = f"智能深部析出... {prog}%"
             return
 
-        # ★这里改回了 >= 3 次，防止硬件上的短暂误报
         afib = self.rhythm_history.count("AFib")
         pvc = self.rhythm_history.count("PVC")
 
@@ -607,6 +667,7 @@ class ECGApp(App):
 
     def on_stop(self):
         self.hw_thread.stop()
+
 
 if __name__ == '__main__':
     ECGApp().run()
